@@ -1,32 +1,43 @@
 # Context FAQ {#context-faq}
 
-Short answers for scoped service state, isolation modes, and common coroutine pitfalls.
+### Why is the layout missing scripts that a widget added? {#owner-bound-state}
 
-> **Prerequisites:** [Context Package](README.md)
+Check that both consumers received the same service instance. Compare the owners
+with `===`. Two live owners have separate lists even when both declare the same
+context class. Also check that the owner delegates to
+`$this->contextManager->getContext($this)`. Returning `new AssetListContext()`
+directly gives every call an empty list.
 
-## Getting Started {#getting-started}
+### Why does the next job still see the previous list? {#reset-contexts}
 
-### When should I use Context? {#use-context}
+In a non-coroutine loop, call `reset()` on the same manager in the host's
+`finally` block. This drops the cached state for **all** owners on that manager.
+Any references you kept still point to the old objects. Check for a context saved
+on a shared service or captured by a long-lived callback.
 
-Use Context when one long-lived service owns mutable state across multiple methods and that state must follow the current request or coroutine scope. If you only need a one-step handoff, request attributes are usually simpler.
-See [Context Package](README.md) and [HTTP Request](https://github.com/switon-php/http/blob/main/docs/request.md#request).
+The reset leaves active coroutine storage and the fallback storage used outside
+a coroutine in coroutine mode intact. See the [two-page example](README.md#scope-resolution).
 
-### Why inject `Switon\Core\ContextManagerInterface`? {#inject-core-interface}
+### Why does a valid PHP return type raise `ContextException`? {#context-return-type}
 
-Inject the core contract in application code. The context package provides the default implementation during startup, so services stay decoupled from the package class.
-See [Configuration](README.md#configuration).
+The manager needs enough information to construct one object. A return type of
+`object`, `mixed` or a union cannot select a class. An interface or abstract class
+can pass `findContext()` but fail at `createContext()`. A required constructor
+argument also prevents direct construction. Declare a concrete class with defaults.
 
-### What does `getContext()` need to return? {#context-return-type}
+### Why did my newly created context have no effect? {#create-context}
 
-It must declare one loadable context class, and that class must be instantiable with no required constructor arguments. Invalid declarations raise `Switon\Context\Exception\ContextException`.
-See [Context Class Rules](README.md#context-class-rules).
+`createContext()` returns a separate object and leaves the active entry unchanged.
+Use the owner's `getContext()` to update the state its other methods will read.
 
-### When do I use `ContextIsolated`? {#use-contextisolated}
+### Why does a WebSocket message see state from open? {#connection-state}
 
-Use `ContextIsolated` when child coroutines must not share temporary or resource-bound state with the parent, for example transactions or scratch buffers. Without it, child coroutines inherit the parent context.
-See [Core Concepts](README.md#marker-contracts).
+The Swoole HTTP adapter uses `WsConnState` to save contexts implementing
+`Switon\Core\ContextConnScoped` and restore them for later callbacks on the same
+connection. The default manager does not handle connection events. The marker has no
+effect on an ordinary HTTP request.
 
-### What does `resetContexts()` clear? {#reset-contexts}
+## See also {#see-also}
 
-It clears only the non-coroutine cache on the manager instance. In long-lived workers, that means you still need to reset it when you want to stop reusing state across requests.
-See [Keep in Mind](README.md#keep-in-mind) and [Design Rationale](design.md#design-rationale).
+- [Choose the appropriate manager interface](README.md#configuration)
+- [Decide where a field belongs](design.md#core-problem)

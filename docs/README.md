@@ -1,124 +1,133 @@
 # Context Package {#context-package}
 
-`switon/context` keeps mutable service-owned state out of shared services. Use one context object when a service needs request- or coroutine-scoped data that should follow the current request or coroutine scope.
+Which fields on a shared service should start empty on the next request?
+Put those fields on a typed context object. Keep dependencies and stable configuration
+on the service. A reviewer can then see what must be isolated by reading one small class.
 
-**Key features:**
+## Concept map {#concept-map}
 
-- **Owner-bound state:** one service owns one dedicated `*Context` object.
-- **Runtime-aware storage:** the same service code works in non-coroutine and coroutine runtimes.
-- **Child scope control:** child coroutines inherit parent context by default; `ContextIsolated` opts into fresh state and child-scope events.
-- **Core contract first:** application code injects `Switon\Core\ContextManagerInterface`; the package supplies the default binding.
-
----
+| Term | Role in a page renderer |
+| --- | --- |
+| Owner | The shared `AssetList` service that widgets call. It implements `Switon\Core\ContextAware`. |
+| Context | An `AssetListContext` holding the scripts collected for one page. |
+| Manager | `Switon\Core\ContextManagerInterface` finds or creates the current state for that owner. |
+| Scope | The lifetime in which calls on the same owner see the same state. The runtime controls when it ends. |
 
 ## Installation {#installation}
 
-**Requirements:** PHP 8.3+
+Requires PHP 8.3 or later.
 
 ```bash
 composer require switon/context
 ```
 
----
-
 ## Quick Start {#quick-start}
 
-1. Create one `*Context` class for the mutable fields that must follow the current request or coroutine scope.
-2. Implement `Switon\Core\ContextAware` and inject `Switon\Core\ContextManagerInterface`.
-3. Read and update state through `getContext()` instead of storing it on the service itself.
+Two widgets can register a script independently. The layout reads the combined list once.
+The service declares its state type in exactly one place, the return type of `getContext()`.
 
 ```php
-namespace App\Service;
-
 use Switon\Core\Attribute\Autowired;
 use Switon\Core\ContextAware;
 use Switon\Core\ContextManagerInterface;
 
-final class RequestStateContext
+final class AssetListContext
 {
-    public string $userId = '';
+    /** @var array<array-key, string> */
+    public array $scripts = [];
 }
 
-final class RequestState implements ContextAware
+final class AssetList implements ContextAware
 {
     #[Autowired] protected ContextManagerInterface $contextManager;
 
-    public function getContext(): RequestStateContext
+    public function getContext(): AssetListContext
     {
         return $this->contextManager->getContext($this);
     }
 
-    public function setUserId(string $userId): void
+    public function add(string $url): void
     {
-        $this->getContext()->userId = $userId;
+        $this->getContext()->scripts[$url] = $url;
     }
 
-    public function userId(): string
+    /** @return list<string> */
+    public function scripts(): array
     {
-        return $this->getContext()->userId;
+        return array_values($this->getContext()->scripts);
     }
 }
 ```
 
----
+### How can I check the boundary between pages? {#scope-resolution}
 
-## Core Concepts {#core-concepts}
+Run this after the classes above in a non-coroutine CLI process with Composer autoloading
+and `switon/di` installed. The example plays the role of a host rendering two pages.
+It keeps the same service and resets the manager between pages.
 
-### Owner-Bound State {#owner-bound-state}
+```php
+$container = new Switon\Di\Container();
+(new Switon\Di\ServiceProvider())->register($container);
+(new Switon\Context\ServiceProvider())->register($container);
 
-The context class holds mutable fields. The service keeps behavior. If the value must reset with the current request or coroutine scope, do not store it directly on the service.
+$assets = $container->make(AssetList::class);
+$manager = $container->get(Switon\Core\ContextManagerInterface::class);
 
-### Scope Resolution {#scope-resolution}
+try {
+    $assets->add('/charts.js');
+    $assets->add('/charts.js');
+    $assets->add('/map.js');
+    var_dump($assets->scripts()); // ['/charts.js', '/map.js']
+} finally {
+    $manager->reset();
+}
 
-`Switon\Core\ContextManagerInterface` returns one context per owner and runtime scope.
+var_dump($assets->scripts()); // []
+```
 
-- In non-coroutine runtimes, the same owner gets the same context object for the current manager instance.
-- In coroutine runtimes, child coroutines reuse the parent context by default when one already exists.
-- If coroutine mode is enabled but the current code is not inside a coroutine yet, the manager falls back to root storage.
-- `ContextIsolated` opts into a fresh child context when child-local mutation is required.
+In application code, inject the same shared owner into each consumer. Calling `make()`
+separately for each widget would give each widget its own list.
 
-Child-scope events:
+## How does the manager choose the state class? {#context-class-rules}
 
-- `ChildContextInherited`
-- `ChildContextCreated`
-- `ChildContextPropagated`
+The manager reads the return type of the owner's `getContext()` method. It constructs
+that class directly, so the class must be loadable, concrete and callable with no arguments.
+Use property defaults for initial values. The `Context` suffix is a naming convention.
+There is no separate binding for `AssetListContext`.
 
-### Marker Contracts {#marker-contracts}
+## Which interface should I inject? {#configuration}
 
-- `ContextAware` marks the service that owns the state.
-- `ContextIsolated` marks context classes that must not be shared across child coroutines.
-- `ContextConnScoped` marks connection-lifecycle state; this package only treats `ContextIsolated` specially.
+The package declares `Switon\Context\ServiceProvider` for discovery. It binds the Core
+contract used by services to the package interface used by runtime adapters. There is
+no package configuration block. The standalone example registers the provider explicitly.
 
-### Context Class Rules {#context-class-rules}
+## What separates requests across runtimes? {#keep-in-mind}
 
-- `getContext()` must declare one loadable context class.
-- The context class must be instantiable with no required constructor arguments.
-- Invalid declarations raise `Switon\Context\Exception\ContextException`.
+`AssetList` always calls `getContext($this)` on the manager. The manager selects
+storage for the current execution and uses the owner’s object ID to find the list.
 
----
+| Runtime | Where the list lives | What separates pages |
+| --- | --- | --- |
+| PHP-FPM | In the manager created during the PHP request. | PHP releases request state at shutdown, even when the same worker handles the next request. |
+| Sequential worker with coroutine mode off | In the long-lived manager. | The host calls `reset()` between jobs, including after failures. |
+| Swoole with a separate request coroutine per page | In the current request coroutine’s storage. | Each request has its own storage, so two pages can be in progress at once. |
 
-## Configuration {#configuration}
+With coroutine mode enabled, code running outside an active coroutine uses a separate
+fallback cache. It survives `reset()`. Collect page data inside the request handler.
 
-There is no `switon.yml` block for this package.
+## Should child coroutines share the list? {#child-scope}
 
-- Inject `Switon\Core\ContextManagerInterface` in application code; the package provides the default implementation for you.
-- `Switon\Context\ContextManagerInterface` is the helper contract for framework and test code, not the app-facing one.
+By default a child can reuse its direct parent's list. To give every child its own list,
+implement `Switon\Core\ContextIsolated` on `AssetListContext`. The same child still reuses
+its list on subsequent calls. See [how first access determines sharing](design.md#child-lookup).
 
----
-
-## Keep in Mind {#keep-in-mind}
-
-- Put mutable request state in the context object, not on the service.
-- Use `#[Communal]` for intentionally shared properties; keep mutable request state in `Context`.
-- Use `ContextIsolated` only when child coroutines must not share state with the parent.
-- `resetContexts()` only clears the non-coroutine cache; root fallback storage stays alive.
-- Use request attributes for one-step handoffs instead of creating a context class.
-
----
+For WebSocket state that should survive across messages, the HTTP adapter recognizes
+`Switon\Core\ContextConnScoped` on the context class. Its [connection lifetime](faq.md#connection-state)
+is separate from child coroutine isolation.
 
 ## Next {#next}
 
-- **To compare Context with request attributes:** [HTTP Request](https://github.com/switon-php/http/blob/main/docs/request.md#request)
-- **To understand propagation and isolation details:** [Design Rationale](design.md#design-rationale)
-- **To answer common adoption questions:** [FAQ](faq.md#context-faq)
-- **Implementation walkthrough (coroutine storage evolution):** [Context internals](internals/README.md)
+- [What if two pages overlap?](design.md#overlapping-requests)
+- [Where should a value live?](design.md#core-problem)
+- [Why is the list empty or stale?](faq.md#reset-contexts)
+- [How does DI create an owner?](https://github.com/switon-php/di/blob/main/docs/README.md#shared-versus-fresh)

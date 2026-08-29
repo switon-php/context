@@ -19,7 +19,7 @@ Why context isolation matters in long-running runtimes.
 
 ### The PHP-FPM World {#php-fpm-world}
 
-Traditional PHP-FPM runs one request per process. The key property is automatic isolation.
+A PHP-FPM worker can serve many requests sequentially. Each request starts with fresh application state.
 
 ```php
 class RequestState
@@ -38,8 +38,7 @@ class RequestState
 }
 ```
 
-In FPM, each request has its own memory space. When the request ends, state is released with the process lifecycle. One
-request cannot read another request's state.
+PHP releases request-scoped objects at request shutdown, even when the worker stays alive.
 
 ### The Swoole Challenge {#the-swoole-challenge}
 
@@ -71,7 +70,7 @@ What we want is a context system that:
 
 - **Transparent** - Same code works in both FPM and Swoole, no `if (swoole_running())` checks
 - **Automatic** - No manual coroutine ID tracking or context passing
-- **Safe** - Impossible to accidentally share state between requests
+- **Scoped** - Keep request data on the context instead of shared service properties
 - **Fast** - Minimal overhead, no performance penalty
 - **Flexible** - Support inherited sharing, isolated child state, and adapter-owned connection lifetime markers
 - **Zero configuration** - Works out of the box, no setup required
@@ -100,7 +99,7 @@ The core concurrency problem this design solves.
 
 ### FPM: Natural Isolation {#fpm-natural-isolation}
 
-In traditional PHP-FPM, each request runs in a separate process:
+In PHP-FPM, the application creates a fresh service for each request.
 
 ```php
 class RequestState
@@ -113,9 +112,13 @@ class RequestState
     }
 }
 
-// Request 1 (Process A): $request->attributes = ['user_id' => 123]
-// Request 2 (Process B): $request->attributes = ['user_id' => 456]
-// ✅ No conflict: Different processes, different memory
+// First request
+$request = new RequestState();
+$request->setAttribute('user_id', 123);
+
+// Next request in the same worker
+$request = new RequestState();
+$request->setAttribute('user_id', 456);
 ```
 
 ### Swoole: Shared Memory Problem {#swoole-memory-problem}
@@ -451,7 +454,7 @@ In Swoole, not all properties are dangerous. Switon uses markers to make code re
 - **Context class** - Per-scope state (isolated by `ContextManager` in production)
 - **No marker** - Treat as needing review in Swoole-style deployments
 
-> **For the `#[Communal]` marker, see [Core Package](../../core/README.md#context-state).**
+> See the [Core FAQ](https://github.com/switon-php/core/blob/main/docs/faq.md#what-communal) for what `#[Communal]` means at runtime.
 
 The context class is a data container. Public properties are enough because the owner component controls access.
 
@@ -947,15 +950,15 @@ In coroutine runtime:
 
 In FPM:
 
-1. `extension_loaded('swoole')` returns `false`
+1. Coroutine mode is disabled
 2. Store context directly in `$_context` property
-3. Each request runs in separate process, so property is naturally isolated
+3. Request shutdown releases this object before the next request
 
 What this gives:
 
 - **Same component API** in both environments
 - **Low FPM overhead** - direct property storage
-- **Automatic isolation path** - process isolation in FPM, coroutine isolation in Swoole
+- **Automatic isolation path** - request isolation in FPM, coroutine isolation in Swoole
 - **No per-component runtime wiring**
 
 Problems solved:
