@@ -135,8 +135,11 @@ class ContextManager implements ContextManagerInterface
     /**
      * Return the current state for this owner, creating it on first access.
      *
-     * With coroutine mode enabled, a lookup outside active coroutine storage
-     * uses the manager's separate root cache.
+     * A child shares its live parent's state unless the context implements `ContextIsolated`.
+     * If the parent has no entry, the child creates one and fills empty ancestor slots
+     * up to the first existing entry. A child whose parent has exited creates local state.
+     *
+     * Without coroutine storage, coroutine mode uses a separate root cache.
      *
      * @param int $cid Internal coroutine ID (0 = current coroutine)
      *
