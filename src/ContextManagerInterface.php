@@ -16,7 +16,7 @@ use Switon\Core\ContextAware;
  * - <code>findContext()</code> resolves the declared <code>getContext()</code> return type
  * - <code>createContext()</code> instantiates the resolved type after validation
  * - <code>createContext()</code> validates loadable zero-argument context classes
- * - <code>resetContexts()</code> only clears the per-object non-coroutine cache
+ * - <code>reset()</code> only clears the per-object non-coroutine cache
  *
  * Resolution and instantiation are split intentionally: <code>findContext()</code>
  * may return a loadable declared type, while <code>createContext()</code> performs
@@ -58,5 +58,5 @@ interface ContextManagerInterface extends \Switon\Core\ContextManagerInterface
      *
      * @internal
      */
-    public function resetContexts(): void;
+    public function reset(): void;
 }

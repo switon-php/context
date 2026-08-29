@@ -215,7 +215,7 @@ class ContextManager implements ContextManagerInterface
      *
      * Rarely needed in normal application code. Coroutine-bound contexts are released by coroutine lifecycle. Root fallback contexts in <code>$roots</code> are retained.
      */
-    public function resetContexts(): void
+    public function reset(): void
     {
         $this->contexts = [];
     }

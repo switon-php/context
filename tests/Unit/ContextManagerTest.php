@@ -190,7 +190,7 @@ class ContextManagerTest extends TestCase
         $component = new TestComponent();
         $originalContext = $this->contextManager->getContext($component);
 
-        $this->contextManager->resetContexts();
+        $this->contextManager->reset();
         $newContext = $this->contextManager->getContext($component);
 
         $this->assertNotSame($originalContext, $newContext);
@@ -248,9 +248,9 @@ class ContextManagerTest extends TestCase
             $this->assertSame($context1, $context2);
             $this->assertSame('v', $context2->data['k']);
 
-            $this->contextManager->resetContexts();
+            $this->contextManager->reset();
             $context3 = $this->contextManager->getContext($component);
-            $this->assertSame($context1, $context3, 'resetContexts() should not clear coroutine root storage');
+            $this->assertSame($context1, $context3, 'reset() should not clear coroutine root storage');
         } finally {
             Runtime::setCoroutineEnabled(false);
         }
@@ -345,10 +345,10 @@ class ContextManagerTest extends TestCase
 
         // Outside of any coroutine: ContextManager should use roots storage
         $first = $this->contextManager->getContext($component);
-        $this->contextManager->resetContexts();
+        $this->contextManager->reset();
         $second = $this->contextManager->getContext($component);
 
-        // roots are not cleared by resetContexts(), so instance must be the same
+        // roots are not cleared by reset(), so instance must be the same
         $this->assertSame($first, $second);
         $this->assertInstanceOf(TestComponentContext::class, $second);
     }
@@ -571,11 +571,11 @@ class ContextManagerTest extends TestCase
         \Swoole\Coroutine\run(function () use ($manager, $component, &$contextBefore, &$contextAfter): void {
             $contextBefore = $manager->getContext($component);
             $contextBefore->data['key'] = 'value';
-            $manager->resetContexts();
+            $manager->reset();
             $contextAfter = $manager->getContext($component);
         });
 
-        // Assert: resetContexts clears only non-coroutine storage; coroutine context unchanged
+        // Assert: reset clears only non-coroutine storage; coroutine context unchanged
         $this->assertSame($contextBefore, $contextAfter);
         $this->assertSame('value', $contextAfter->data['key']);
     }
@@ -651,7 +651,7 @@ class ContextManagerTest extends TestCase
         $component = new TestComponent();
         $classBefore = $this->contextManager->findContext($component);
 
-        $this->contextManager->resetContexts();
+        $this->contextManager->reset();
 
         $classAfter = $this->contextManager->findContext($component);
         $this->assertSame($classBefore, $classAfter);
