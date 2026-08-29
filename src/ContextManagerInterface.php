@@ -14,7 +14,7 @@ use Switon\Core\ContextAware;
  * Use this extended contract to inspect a context type or create a detached instance.
  *
  * Road-signs:
- * - application state and sequential job cleanup: Core ContextManagerInterface
+ * - request scope and sequential job cleanup: Core ContextManagerInterface
  * - owner return type: ContextAware
  * - independent child state: ContextIsolated
  *
