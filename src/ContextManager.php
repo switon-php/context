@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Switon\Context;
 
-use ArrayObject;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use ReflectionClass;
 use ReflectionMethod;
@@ -23,34 +22,28 @@ use Swoole\Coroutine;
 use function spl_object_id;
 
 /**
- * Manages context-scoped mutable state for <code>ContextAware</code> components.
+ * Resolve typed state for a shared service in the current runtime scope.
  *
- * Use when <code>ContextAware</code> components need mutable state that must not leak across runtime scopes.
+ * The owner class determines the state type. The live owner instance identifies
+ * the state within a scope. Keep the owner alive while its object ID is in use.
+ *
+ * Guidance: Resolve state inside service methods. Saving it on a shared owner
+ * keeps the previous scope alive across a reset.
+ *
+ * Type discovery reads the return type without calling the owner. Detached
+ * construction bypasses DI. Active state is created on first access.
  *
  * Road-signs:
- * - <code>findContext()</code> reads the declared <code>getContext()</code> return type
- * - <code>createContext()</code> validates loadable zero-argument context classes
- * - <code>getContext()</code> chooses non-coroutine cache / coroutine inheritance / root fallback
- * - <code>ContextIsolated</code> creates a fresh child-coroutine context
- * - child-sharing events: inherited / created / propagated
+ * - child-local state: ContextIsolated
+ * - parent reuse or first write: ChildContextInherited / ChildContextPropagated
+ * - fresh isolated state: ChildContextCreated
+ * - WebSocket connection snapshots: WsConnState
  *
- * Runtime behavior:
- * - Non-coroutine runtime: contexts are cached in <code>$contexts</code> by object ID.
- * - Coroutine runtime: contexts are stored in coroutine context, with parent inheritance by default.
- * - Coroutine enabled without current coroutine context: contexts fall back to <code>$roots</code>.
- * - <code>ContextIsolated</code>: child coroutine always gets a fresh context instance.
- *
- * Guidance: Keep context classes constructor-free and loadable; context state belongs in the returned context object, not in the owner service.
- *
- * @see \Switon\Context\ServiceProvider
+ * @see \Switon\Http\Server\Adapter\WsConnState
+ * @see \Switon\Core\ContextAware
  * @see \Switon\Core\ContextManagerInterface
- * @see \Switon\Context\ContextManagerInterface Helper operations
- * @see \Switon\Core\ContextAware Context owner boundary
- * @see \Switon\Core\ContextIsolated Isolation marker
- * @see \Switon\Context\Event\ChildContextInherited Parent-sharing path
- * @see \Switon\Context\Event\ChildContextCreated Isolation path
- * @see \Switon\Context\Event\ChildContextPropagated Propagation path
- * @see \Switon\Context\Exception\ContextException
+ * @see \Switon\Context\ServiceProvider
+ * @see \Switon\Core\ContextIsolated
  */
 class ContextManager implements ContextManagerInterface
 {
@@ -140,80 +133,79 @@ class ContextManager implements ContextManagerInterface
     }
 
     /**
-     * Returns request/coroutine-scoped context for one component instance.
+     * Return the current state for this owner, creating it on first access.
      *
-     * In coroutine mode, child coroutines inherit parent context unless the
-     * context class implements <code>ContextIsolated</code>.
+     * With coroutine mode enabled, a lookup outside active coroutine storage
+     * uses the manager's separate root cache.
      *
-     * @param ContextAware $object
      * @param int $cid Internal coroutine ID (0 = current coroutine)
      *
      * @throws ContextException
      */
     public function getContext(ContextAware $object, int $cid = 0): mixed
     {
-        $object_id = spl_object_id($object);
+        $id = spl_object_id($object);
+        if (!Runtime::isCoroutineEnabled()) {
+            return $this->contexts[$id] ??= $this->createContext($object);
+        }
 
-        if (Runtime::isCoroutineEnabled()) {
-            if ($ao = Coroutine::getContext($cid)) {
-                if (($context = $ao[$object_id] ?? null) === null) {
-                    $parent_cid = Coroutine::getPcid();
-                    if (!is_int($parent_cid) || $parent_cid === -1) {
-                        return $ao[$object_id] = $this->createContext($object);
-                    }
+        $storage = Coroutine::getContext($cid);
+        if ($storage === null) {
+            return $this->roots[$id] ??= $this->createContext($object);
+        }
+        if (isset($storage[$id])) {
+            return $storage[$id];
+        }
 
-                    $context_class = $this->findContext($object);
-                    if (is_subclass_of($context_class, ContextIsolated::class)) {
-                        $context = $ao[$object_id] = $this->createContext($object);
-                        $this->eventDispatcher->dispatch(new ChildContextCreated($this, $object::class, get_class($context), Coroutine::getCid(), $parent_cid));
-                        return $context;
-                    }
+        $parentCid = Coroutine::getPcid($cid);
+        if (!is_int($parentCid) || $parentCid === -1) {
+            return $storage[$id] = $this->createContext($object);
+        }
 
-                    $parent_ao = Coroutine::getContext($parent_cid) ?? new ArrayObject();
-                    $current_cid = Coroutine::getCid();
-
-                    if (($context = $parent_ao[$object_id] ?? null) !== null) {
-                        $ao[$object_id] = $context;
-                        $this->eventDispatcher->dispatch(new ChildContextInherited($this, $object::class, get_class($context), $current_cid, $parent_cid));
-                        return $context;
-                    }
-
-                    $context = $ao[$object_id] = $this->createContext($object);
-                    $parent_ao[$object_id] = $context;
-                    $this->eventDispatcher->dispatch(new ChildContextPropagated($this, $object::class, get_class($context), $current_cid, $parent_cid));
-                    // Propagate up to root so all ancestors and their other children share
-                    $ancestor_cid = $parent_cid;
-                    while (true) {
-                        $pid = Coroutine::getPcid($ancestor_cid);
-                        if (!is_int($pid) || $pid === -1) {
-                            break;
-                        }
-                        $ancestor_ao = Coroutine::getContext($pid);
-                        if ($ancestor_ao === null || isset($ancestor_ao[$object_id])) {
-                            break;
-                        }
-                        $ancestor_ao[$object_id] = $context;
-                        $ancestor_cid = $pid;
-                    }
-                }
-                return $context;
-            } elseif (($context = $this->roots[$object_id] ?? null) === null) {
-                return $this->roots[$object_id] = $this->createContext($object);
-            } else {
-                return $context;
-            }
-        } else {
-            if (($context = $this->contexts[$object_id] ?? null) === null) {
-                $context = $this->contexts[$object_id] = $this->createContext($object);
-            }
+        $childCid = $cid === 0 ? Coroutine::getCid() : $cid;
+        if (is_subclass_of($this->findContext($object), ContextIsolated::class)) {
+            $context = $storage[$id] = $this->createContext($object);
+            $this->eventDispatcher->dispatch(new ChildContextCreated($this, $object::class, $context::class, $childCid, $parentCid));
             return $context;
         }
+
+        // A child may outlive its parent. Only a live direct parent can share state.
+        $parent = Coroutine::getContext($parentCid);
+        if ($parent === null) {
+            return $storage[$id] = $this->createContext($object);
+        }
+        if (isset($parent[$id])) {
+            $context = $storage[$id] = $parent[$id];
+            $this->eventDispatcher->dispatch(new ChildContextInherited($this, $object::class, $context::class, $childCid, $parentCid));
+            return $context;
+        }
+
+        $context = $storage[$id] = $this->createContext($object);
+        $parent[$id] = $context;
+        $this->eventDispatcher->dispatch(new ChildContextPropagated($this, $object::class, $context::class, $childCid, $parentCid));
+
+        // Fill empty ancestor slots without replacing an existing branch's state.
+        $ancestorCid = $parentCid;
+        while (true) {
+            $pid = Coroutine::getPcid($ancestorCid);
+            if (!is_int($pid) || $pid === -1) {
+                break;
+            }
+            $ancestor = Coroutine::getContext($pid);
+            if ($ancestor === null || isset($ancestor[$id])) {
+                break;
+            }
+            $ancestor[$id] = $context;
+            $ancestorCid = $pid;
+        }
+
+        return $context;
     }
 
     /**
-     * Clears the per-object cache used outside coroutine storage.
+     * Drop all owners' non-coroutine entries at a host-managed boundary.
      *
-     * Rarely needed in normal application code. Coroutine-bound contexts are released by coroutine lifecycle. Root fallback contexts in <code>$roots</code> are retained.
+     * Existing references, cached type information and root fallback entries survive.
      */
     public function reset(): void
     {

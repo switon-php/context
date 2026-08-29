@@ -20,11 +20,87 @@ use Switon\Context\Tests\TestCase;
 use Switon\Core\Runtime;
 use Switon\Testing\EventDispatcher as TestEventDispatcher;
 use LogicException;
+use Swoole\Coroutine;
 
 use function extension_loaded;
 
 class ContextManagerTest extends TestCase
 {
+    protected bool $previousCoroutineMode;
+
+    protected function setUp(): void
+    {
+        $this->previousCoroutineMode = Runtime::isCoroutineEnabled();
+        parent::setUp();
+    }
+
+    protected function tearDown(): void
+    {
+        Runtime::setCoroutineEnabled($this->previousCoroutineMode);
+        parent::tearDown();
+    }
+
+    public function testExplicitChildLookupUsesTheTargetParentAndEventIds(): void
+    {
+        if (!extension_loaded('swoole')) {
+            $this->markTestSkipped('Requires Swoole.');
+        }
+        Runtime::setCoroutineEnabled(true);
+        $owner = new TestComponent();
+        $isolated = new TestComponentWithIsolatedContext();
+        $manager = $this->contextManager;
+        $dispatcher = $this->eventDispatcher;
+        $dispatcher->clear();
+
+        Coroutine\run(function () use ($manager, $owner, $isolated, &$parent, &$selected, &$actual, &$parentId, &$childId): void {
+            $parentId = Coroutine::getCid();
+            $parent = $manager->getContext($owner);
+            $childId = Coroutine::create(function () use ($manager, $owner, &$actual): void {
+                Coroutine::yield();
+                $actual = $manager->getContext($owner);
+            });
+            $selected = $manager->getContext($owner, $childId);
+            $manager->getContext($isolated, $childId);
+            Coroutine::resume($childId);
+        });
+
+        $this->assertSame($parent, $selected);
+        $this->assertSame($selected, $actual);
+        foreach ([ChildContextInherited::class, ChildContextCreated::class] as $class) {
+            $events = $dispatcher->getEventsByClass($class);
+            $this->assertCount(1, $events);
+            $this->assertSame($childId, $events[0]->cid);
+            $this->assertSame($parentId, $events[0]->parentCid);
+        }
+    }
+
+    public function testFirstLookupAfterParentExitDoesNotReportPropagation(): void
+    {
+        if (!extension_loaded('swoole')) {
+            $this->markTestSkipped('Requires Swoole.');
+        }
+        Runtime::setCoroutineEnabled(true);
+        $owner = new TestComponent();
+        $manager = $this->contextManager;
+        $dispatcher = $this->eventDispatcher;
+        $dispatcher->clear();
+
+        Coroutine\run(function () use ($manager, $owner, &$first, &$second): void {
+            Coroutine::create(function () use ($manager, $owner, &$childId, &$first, &$second): void {
+                $childId = Coroutine::create(function () use ($manager, $owner, &$first, &$second): void {
+                    Coroutine::yield();
+                    $first = $manager->getContext($owner);
+                    $second = $manager->getContext($owner);
+                });
+            });
+            Coroutine::resume($childId);
+        });
+
+        $this->assertInstanceOf(TestComponentContext::class, $first);
+        $this->assertSame($first, $second);
+        $this->assertFalse($dispatcher->hasDispatched(ChildContextPropagated::class));
+    }
+
     public function testFindContextReturnsCorrectClassName(): void
     {
         $component = new TestComponent();
@@ -181,7 +257,7 @@ class ContextManagerTest extends TestCase
         $this->assertSame('value2', $context2->data['key']);
     }
 
-    public function testResetContextsClearsAllInstances(): void
+    public function testResetClearsAllInstances(): void
     {
         // Ensure this test runs in non-coroutine mode so that ContextManager
         // uses per-object storage ($contexts) instead of coroutine roots.
@@ -317,7 +393,7 @@ class ContextManagerTest extends TestCase
         \Swoole\Coroutine\run(function () use ($manager, $component, &$parentContext, &$childContext): void {
             // Arrange: parent coroutine gets isolated context
             $parentContext = $manager->getContext($component);
-            $parentContext->data['counter'] = 1;
+            $parentContext->counter = 1;
 
             // Act: child coroutine gets its own context instance
             \Swoole\Coroutine::create(function () use ($manager, $component, &$childContext): void {
@@ -329,7 +405,7 @@ class ContextManagerTest extends TestCase
         $this->assertInstanceOf(TestIsolatedContext::class, $parentContext);
         $this->assertInstanceOf(TestIsolatedContext::class, $childContext);
         $this->assertNotSame($parentContext, $childContext);
-        $this->assertSame(1, $parentContext->data['counter'] ?? 1);
+        $this->assertSame(1, $parentContext->counter);
         $this->assertSame(0, $childContext->counter);
     }
 
@@ -554,7 +630,7 @@ class ContextManagerTest extends TestCase
         $this->assertSame('grandchild', $grandchildContext->data['source']);
     }
 
-    public function testResetContextsDoesNotAffectCoroutineScopedContext(): void
+    public function testResetDoesNotAffectCoroutineScopedContext(): void
     {
         if (!extension_loaded('swoole')) {
             $this->markTestSkipped('Swoole extension is not loaded; coroutine tests skipped.');
@@ -646,7 +722,7 @@ class ContextManagerTest extends TestCase
         }
     }
 
-    public function testResetContextsDoesNotAffectFindContextClassCache(): void
+    public function testResetDoesNotAffectFindContextClassCache(): void
     {
         $component = new TestComponent();
         $classBefore = $this->contextManager->findContext($component);
